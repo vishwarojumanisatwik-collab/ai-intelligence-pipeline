@@ -1,41 +1,69 @@
-import aiohttp
 import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
 import xml.etree.ElementTree as ET
+
+import aiohttp
+
+from src.models.research_paper import ResearchPaper
 
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 
+PAGE_SIZE = 100
+TARGET_PAPERS = 1000
 
-async def fetch_arxiv(query: str, max_results: int = 10):
+OUTPUT_DIR = Path("data/output")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(levelname)s] %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+async def fetch_arxiv_page(
+    session: aiohttp.ClientSession,
+    query: str,
+    start: int,
+    max_results: int
+) -> str:
+
     params = {
         "search_query": query,
-        "start": 0,
+        "start": start,
         "max_results": max_results,
         "sortBy": "submittedDate",
         "sortOrder": "descending",
     }
 
-    print("[INFO] Connecting to ArXiv...")
+    logger.info(
+        f"Fetching ArXiv page: start={start}, "
+        f"size={max_results}"
+    )
 
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            ARXIV_API_URL,
-            params=params,
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as response:
+    async with session.get(
+        ARXIV_API_URL,
+        params=params,
+        timeout=aiohttp.ClientTimeout(total=60)
+    ) as response:
 
-            print("[INFO] HTTP status:", response.status)
+        logger.info(
+            f"ArXiv HTTP status: {response.status}"
+        )
 
-            response.raise_for_status()
+        response.raise_for_status()
 
-            xml_data = await response.text()
-
-            print("[INFO] Response size:", len(xml_data), "characters")
-
-    return xml_data
+        return await response.text()
 
 
-def parse_arxiv(xml_data: str):
+def parse_arxiv(xml_data: str) -> list[dict]:
+
     root = ET.fromstring(xml_data)
 
     namespace = {
@@ -72,7 +100,10 @@ def parse_arxiv(xml_data: str):
 
         authors = []
 
-        for author in entry.findall("atom:author", namespace):
+        for author in entry.findall(
+            "atom:author",
+            namespace
+        ):
 
             name = author.findtext(
                 "atom:name",
@@ -88,47 +119,135 @@ def parse_arxiv(xml_data: str):
             "summary": " ".join(summary.split()),
             "authors": authors,
             "paper_url": paper_id,
-            "published_date": published,
+            "published_date": published
         })
 
     return papers
 
 
-async def main():
+def convert_to_model(raw_paper: dict) -> ResearchPaper:
 
-    print("[INFO] ArXiv crawler started")
+    return ResearchPaper(
+        title=raw_paper["title"],
+        authors=raw_paper["authors"],
+        paper_url=raw_paper["paper_url"],
+        published_date=raw_paper["published_date"],
+        collectedAt=datetime.now(timezone.utc)
+    )
 
-    try:
 
-        xml_data = await fetch_arxiv(
-            query="cat:cs.AI",
-            max_results=10
+async def collect_papers(
+    query: str,
+    target: int
+) -> list[ResearchPaper]:
+
+    papers = []
+
+    async with aiohttp.ClientSession() as session:
+
+        for start in range(0, target, PAGE_SIZE):
+
+            remaining = target - start
+            page_size = min(PAGE_SIZE, remaining)
+
+            try:
+
+                xml_data = await fetch_arxiv_page(
+                    session=session,
+                    query=query,
+                    start=start,
+                    max_results=page_size
+                )
+
+                page_papers = parse_arxiv(xml_data)
+
+                logger.info(
+                    f"Papers returned: {len(page_papers)}"
+                )
+
+                for raw_paper in page_papers:
+
+                    try:
+
+                        paper = convert_to_model(
+                            raw_paper
+                        )
+
+                        papers.append(paper)
+
+                    except Exception as error:
+
+                        logger.error(
+                            f"Invalid paper skipped: {error}"
+                        )
+
+                logger.info(
+                    f"Total valid papers: {len(papers)}"
+                )
+
+                if len(page_papers) < page_size:
+                    logger.info(
+                        "ArXiv returned fewer records than requested."
+                    )
+                    break
+
+                # Be respectful of the source API.
+                await asyncio.sleep(3)
+
+            except aiohttp.ClientError as error:
+
+                logger.error(
+                    f"ArXiv request failed: {error}"
+                )
+
+                break
+
+    return papers
+
+
+def save_json(papers: list[ResearchPaper]):
+
+    output_file = OUTPUT_DIR / "research_papers.json"
+
+    data = [
+        paper.model_dump(mode="json")
+        for paper in papers
+    ]
+
+    with open(
+        output_file,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            data,
+            file,
+            indent=2,
+            ensure_ascii=False
         )
 
-        print("[INFO] Parsing response...")
+    logger.info(
+        f"JSON saved: {output_file}"
+    )
 
-        papers = parse_arxiv(xml_data)
 
-        print("[INFO] Papers found:", len(papers))
+async def main():
 
-        for index, paper in enumerate(papers, start=1):
+    logger.info("====================================")
+    logger.info("ArXiv Research Paper Pipeline")
+    logger.info("====================================")
 
-            print("\n" + "=" * 80)
+    papers = await collect_papers(
+        query="cat:cs.AI",
+        target=TARGET_PAPERS
+    )
 
-            print(f"PAPER #{index}")
+    logger.info(
+        f"FINAL PAPER COUNT: {len(papers)}"
+    )
 
-            print("TITLE:", paper["title"])
-
-            print("AUTHORS:", paper["authors"])
-
-            print("URL:", paper["paper_url"])
-
-            print("PUBLISHED:", paper["published_date"])
-
-    except Exception as error:
-
-        print("[ERROR]", type(error).__name__)
-        print("[ERROR]", error)
+    save_json(papers)
 
 
 if __name__ == "__main__":
